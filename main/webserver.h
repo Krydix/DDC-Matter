@@ -20,6 +20,14 @@ typedef esp_err_t (*web_set_level_cb_t)(bool contrast, uint8_t vcp, uint8_t valu
 typedef esp_err_t (*web_open_commissioning_window_cb_t)(void *ctx);
 
 typedef struct {
+    ddc_wake_result_t ddc;
+    bool input_restored; /* the last selected input was re-asserted after a reconnect */
+} web_wake_result_t;
+
+/* request->probe_vcp is filled in by the application. */
+typedef esp_err_t (*web_wake_display_cb_t)(const ddc_wake_request_t *request, web_wake_result_t *result, void *ctx);
+
+typedef struct {
     ddc_vcp_value_t standard;
     ddc_vcp_value_t alternate;
     ddc_vcp_value_t resolved;
@@ -41,6 +49,7 @@ typedef struct {
     web_set_level_cb_t set_level;
     web_open_commissioning_window_cb_t open_commissioning_window;
     web_get_input_source_state_cb_t get_input_source_state;
+    web_wake_display_cb_t wake_display;
     void *ctx;
 } webserver_context_t;
 

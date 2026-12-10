@@ -714,6 +714,24 @@
               </div>
             </div>
           </details>
+          <details id="wake-controls">
+            <summary>Wake display</summary>
+            <div class="detail-body">
+              <p class="section-note">Sends a display-control power-on command and wakes the selected input’s computer if it has a Wake-on-LAN address. A display stays awake only while its source sends a picture. Support varies by monitor.</p>
+              <div id="wake-reconnect-controls" hidden>
+                <label for="wake-reconnect">Control port reconnect</label>
+                <select id="wake-reconnect" style="max-width:220px;margin:12px">
+                  <option value="auto">Only if needed</option>
+                  <option value="always">Always</option>
+                  <option value="never">Never</option>
+                </select>
+                <label for="wake-off-ms">Disconnect duration (milliseconds)</label>
+                <input id="wake-off-ms" type="number" min="100" max="5000" step="100" value="2000" style="max-width:140px;margin:12px">
+              </div>
+              <button class="button secondary" id="wake-btn" type="button">Try waking display</button>
+              <p class="section-note" id="wake-result" role="status" aria-live="polite"></p>
+            </div>
+          </details>
         </div>
       </section>
     </main>
@@ -830,6 +848,7 @@
 
     function renderConfig(config) {
       state.config = config;
+      $("wake-reconnect-controls").hidden = !config.hdmiReconnectSupported;
       state.dirty = false;
       $("monitor-name").textContent = config.monitorName || "Display";
       $("pnp-id").textContent = `PnP ${config.pnpId || "—"}`;
@@ -1146,6 +1165,47 @@
       } catch (error) { setStatus("Input discovery failed", error.message); }
       finally { setBusy(false); }
     });
+    function describeWake(result) {
+      if (!result.ddcResponding) {
+        return result.reconnected
+          ? "The control port was reconnected, but the monitor is not answering display-control commands yet. Try a longer duration or check its standby settings."
+          : "The monitor is not answering display-control commands. It may switch them off in standby.";
+      }
+      const steps = [result.reconnected ? "Control port reconnected" : "Power-on command sent"];
+      if (result.inputRestored) steps.push("input re-selected");
+      const power = result.powerMode === 1
+        ? "The monitor reports that it is on."
+        : result.powerMode
+          ? "The monitor still reports standby; it wakes fully once its source sends a picture."
+          : "The monitor is answering but does not report its power state. Check whether its screen has woken.";
+      return `${steps.join(", ")}. ${power}`;
+    }
+
+    $("wake-btn").addEventListener("click", async () => {
+      const payload = {};
+      if (state.config?.hdmiReconnectSupported) {
+        payload.offMs = Number($("wake-off-ms").value);
+        payload.reconnect = $("wake-reconnect").value;
+        if (!Number.isInteger(payload.offMs) || payload.offMs < 100 || payload.offMs > 5000) {
+          $("wake-result").textContent = "Choose a duration from 100 to 5000 milliseconds.";
+          return;
+        }
+      }
+      try {
+        setBusy(true, "Trying to wake display", "Sending power-on and waiting for a response…");
+        $("wake-result").textContent = "Wake attempt in progress…";
+        const result = await fetchJson("/api/wake", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+        }, 25000);
+        const message = describeWake(result);
+        $("wake-result").textContent = message;
+        setStatus("Wake attempt complete", message);
+      } catch (error) {
+        $("wake-result").textContent = error.message;
+        setStatus("Wake attempt failed", error.message);
+      } finally { setBusy(false); }
+    });
+
     $("commissioning-window-btn").addEventListener("click", async () => {
       try {
         setBusy(true, "Opening Matter pairing", "Preparing a 15-minute commissioning window…");

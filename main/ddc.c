@@ -19,6 +19,12 @@ static const uint8_t kAlternateInputVcp = 0xF4;
 static const TickType_t kGetVcpResponseDelay = pdMS_TO_TICKS(200);
 static const TickType_t kCapabilitiesResponseDelay = pdMS_TO_TICKS(200);
 static const uint8_t kCapabilitiesReplyOpcode = 0xE3;
+/* DDC/CI asks for at least 50 ms between a write and the next command. */
+static const TickType_t kInterCommandDelay = pdMS_TO_TICKS(60);
+static const TickType_t kWakeSettleDelay = pdMS_TO_TICKS(500);
+static const TickType_t kWakeProbeRetryDelay = pdMS_TO_TICKS(300);
+static const TickType_t kWakeLockTimeout = pdMS_TO_TICKS(2000);
+static const unsigned kWakeProbeAttempts = 3;
 
 static esp_err_t ddc_set_vcp_target_locked(ddc_bus_t *bus, uint8_t ddc_dest, uint8_t vcp_code, uint16_t value);
 static esp_err_t ddc_get_vcp_target_locked(ddc_bus_t *bus, uint8_t ddc_dest, uint8_t vcp_code, ddc_vcp_value_t *value);
@@ -136,6 +142,88 @@ esp_err_t ddc_read_edid(ddc_bus_t *bus, uint8_t *buffer, size_t len)
     return err;
 }
 
+/* Reports whether the display answers DDC/CI at all, and its power mode when
+ * it implements VCP 0xD6. Standby displays often need a moment, so retry. */
+static void ddc_probe_power_locked(ddc_bus_t *bus, uint8_t probe_vcp, ddc_wake_result_t *result)
+{
+    result->ddc_responding = false;
+    result->power_mode = 0;
+    for (unsigned attempt = 0; attempt < kWakeProbeAttempts; ++attempt) {
+        if (attempt > 0) vTaskDelay(kWakeProbeRetryDelay);
+
+        ddc_vcp_value_t value = {0};
+        esp_err_t err = ddc_get_vcp_target_locked(bus, kStandardDdcDest, DDC_VCP_POWER_MODE, &value);
+        if (err == ESP_OK && value.present) {
+            result->ddc_responding = true;
+            result->power_mode = (uint8_t)(value.current_value & 0xff);
+            return;
+        }
+        /* An explicit "unsupported" reply still proves DDC/CI is alive. */
+        if (err == ESP_ERR_NOT_SUPPORTED ||
+            (ddc_get_vcp_target_locked(bus, kStandardDdcDest, probe_vcp, &value) == ESP_OK && value.present)) {
+            result->ddc_responding = true;
+            return;
+        }
+    }
+}
+
+static void ddc_power_on_locked(ddc_bus_t *bus, ddc_wake_result_t *result)
+{
+    if (ddc_set_vcp_target_locked(bus, kStandardDdcDest, DDC_VCP_POWER_MODE, DDC_POWER_MODE_ON) == ESP_OK) {
+        result->power_on_sent = true;
+    }
+    vTaskDelay(kWakeSettleDelay);
+}
+
+esp_err_t ddc_power_on(ddc_bus_t *bus)
+{
+    ESP_RETURN_ON_ERROR(ddc_lock_bus(bus), TAG, "lock failed");
+    esp_err_t err = ddc_set_vcp_target_locked(bus, kStandardDdcDest, DDC_VCP_POWER_MODE, DDC_POWER_MODE_ON);
+    vTaskDelay(kInterCommandDelay);
+    ddc_unlock_bus(bus);
+    return err;
+}
+
+esp_err_t ddc_wake_display(ddc_bus_t *bus, const ddc_wake_request_t *request, ddc_wake_result_t *result)
+{
+    if (request == NULL || result == NULL || request->off_ms < HDMI_WAKE_MIN_OFF_MS ||
+        request->off_ms > HDMI_WAKE_MAX_OFF_MS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    memset(result, 0, sizeof(*result));
+    if (request->reconnect == DDC_WAKE_RECONNECT_ALWAYS && !hdmi_wake_supported()) return ESP_ERR_NOT_SUPPORTED;
+    if (bus == NULL || bus->lock == NULL) return ESP_ERR_INVALID_STATE;
+    /* Do not queue an unbounded wake behind capability probing or another wake. */
+    if (xSemaphoreTake(bus->lock, kWakeLockTimeout) != pdTRUE) return ESP_ERR_TIMEOUT;
+
+    /* Step 1: plain DDC/CI power-on. Needs no extra hardware and is enough for
+     * displays that keep DDC/CI alive in standby. */
+    ddc_power_on_locked(bus, result);
+    ddc_probe_power_locked(bus, request->probe_vcp, result);
+
+    /* Step 2: emulate a source being plugged in, then ask again. HPD and EDID
+     * alone can stay available in standby, so only a power-mode readback of
+     * "on" lets the automatic mode skip the pulse. */
+    bool reports_on = result->ddc_responding && result->power_mode == DDC_POWER_MODE_ON;
+    bool pulse = request->reconnect == DDC_WAKE_RECONNECT_ALWAYS ||
+                 (request->reconnect == DDC_WAKE_RECONNECT_AUTO && hdmi_wake_supported() && !reports_on);
+    esp_err_t err = ESP_OK;
+    if (pulse) {
+        err = hdmi_wake_pulse(request->off_ms, &result->hpd);
+        if (err == ESP_OK) {
+            result->reconnected = true;
+            ddc_power_on_locked(bus, result);
+            ddc_probe_power_locked(bus, request->probe_vcp, result);
+        }
+    }
+    ddc_unlock_bus(bus);
+
+    ESP_LOGI(TAG, "wake: power-on sent=%d reconnect=%d (off=%lu ms, HPD=%d) DDC responding=%d power mode=0x%02X",
+             result->power_on_sent, result->reconnected, (unsigned long)request->off_ms, result->hpd,
+             result->ddc_responding, result->power_mode);
+    return err;
+}
+
 esp_err_t ddc_set_vcp(ddc_bus_t *bus, uint8_t vcp_code, uint16_t value)
 {
     return ddc_set_vcp_for_destination(bus, kStandardDdcDest, vcp_code, value);
@@ -230,15 +318,9 @@ esp_err_t ddc_get_input_source(ddc_bus_t *bus, ddc_vcp_value_t *value)
     ESP_RETURN_ON_ERROR(ddc_lock_bus(bus), TAG, "lock failed");
 
     esp_err_t err = ddc_get_vcp_target_locked(bus, kStandardDdcDest, kStandardInputVcp, value);
-    if (err == ESP_OK && ddc_input_source_value_is_usable(kStandardInputVcp, value)) {
-        ddc_unlock_bus(bus);
-        return ESP_OK;
-    }
-
-    err = ddc_get_vcp_target_locked(bus, kAlternateDdcDest, kAlternateInputVcp, value);
-    if (err == ESP_OK && ddc_input_source_value_is_usable(kAlternateInputVcp, value)) {
-        ddc_unlock_bus(bus);
-        return ESP_OK;
+    if (err != ESP_OK || !ddc_input_source_value_is_usable(kStandardInputVcp, value)) {
+        /* On failure the caller sees the alternate read's error and value. */
+        err = ddc_get_vcp_target_locked(bus, kAlternateDdcDest, kAlternateInputVcp, value);
     }
 
     ddc_unlock_bus(bus);
@@ -258,7 +340,7 @@ esp_err_t ddc_query_capabilities(ddc_bus_t *bus, char *buffer, size_t len)
 
     while (offset < (len - 1)) {
         uint8_t request[7] = {
-            0x51,
+            kStandardDdcDest,
             0x84,
             0xF3,
             (uint8_t)((offset >> 8) & 0xff),
@@ -267,7 +349,6 @@ esp_err_t ddc_query_capabilities(ddc_bus_t *bus, char *buffer, size_t len)
             0x00,
         };
         uint8_t response[40] = {0};
-        request[5] = 0x00;
         request[6] = ddc_checksum((DDC_CI_ADDRESS << 1), request, sizeof(request) - 1);
 
         err = i2c_master_transmit(bus->ddc_dev, request, sizeof(request), 1000);

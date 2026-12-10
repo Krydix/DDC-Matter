@@ -51,6 +51,29 @@ This does not make LG input state perfect for every model, but it prevents the m
 
 ## Hardware
 
+The [DDCMatter V1 custom PCB](hardware/ddcmatter-v1/README.md) includes editable
+KiCad files, Gerbers/drills, an assembly BOM and placement data. It uses a
+soldered 16 MB ESP32 module, USB-C power/programming and a control-only HDMI
+cable to an unused monitor input. Build with `make build-v1` and program with
+`make flash-v1`; the existing web installer targets the older 4 MB layout.
+Two 6 MiB application slots provide A/B OTA storage; an OTA updater and rollback
+integration are not implemented yet. The PCB is a prototype awaiting bench tests.
+
+The web UI has an experimental **Wake display** action, available on every
+board. It runs a ladder of wake steps:
+
+1. Send Wake-on-LAN to the last selected input's computer, if a MAC is saved.
+   A display only stays awake while its selected source sends a picture.
+2. Send DDC/CI power-on (VCP `0xD6` = 1) and read the power mode back.
+3. V1 PCB only: when the display does not report "on", cycle HDMI pin 18 power
+   while isolating DDC to imitate a source being plugged in, then repeat step 2
+   and re-select the last input in case the display jumped to the empty
+   control input. HPD is a read-only monitor output.
+
+Selecting an input from Matter also sends the DDC/CI power-on first; the HDMI
+reconnect pulse never runs automatically. Wake depends on the monitor and is
+not guaranteed: some displays switch DDC/CI off in standby or ignore `0xD6`.
+
 | Signal | GPIO |
 |---|---|
 | I²C SDA | GPIO 21 |
@@ -176,7 +199,17 @@ REST API:
 | `POST` | `/api/test` | Send a one-shot DDC write to test an input value |
 | `POST` | `/api/probe-inputs` | Probe known input values using input readback and update the in-memory mapping |
 | `GET` | `/api/detect` | Re-run the full detection chain |
+| `POST` | `/api/wake` | Attempt to wake the display; optional `reconnect` (`auto`, `always`, `never`; default `auto`) and integer `offMs` (100–5000, default 2000) for the V1 HDMI reconnect pulse |
 | `POST` | `/api/matter/open-commissioning-window` | Re-open a temporary Matter commissioning window for Apple Home or another controller |
+
+`GET /api/config` includes `hdmiReconnectSupported`. The wake response contains
+`ok`, `powerOnSent`, `reconnected`, `ddcResponding`, `powerMode` (VCP `0xD6`
+readback, 0 when the display does not report it) and `inputRestored`, plus
+`offMs` and `hpd` when a reconnect pulse ran; successful execution does not
+establish visible wake. `reconnect: "always"` returns HTTP 501 on builds without
+the V1 circuit, invalid values return 400, and a busy DDC bus returns 409. The
+wake action remains available when startup did not detect the sleeping monitor,
+after normal Matter commissioning.
 
 The web UI is also published on the local network at `http://display-switcher.local/`.
 To avoid mDNS conflicts with Matter, the firmware uses ESP-IDF's shared `mdns` backend for both Matter DNS-SD and the `_http._tcp` web UI advertisement instead of running CHIP `MinimalMdns` alongside a second responder.

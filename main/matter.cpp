@@ -65,12 +65,24 @@ static std::array<endpoint_t *, INPUT_SLOT_COUNT> g_input_endpoints = {};
 
 class MatterStackLockGuard {
 public:
-    MatterStackLockGuard() : status_(lock::chip_stack_lock(portMAX_DELAY)) {}
+    MatterStackLockGuard()
+    {
+        // Use CHIP's public lock API: newer esp-matter releases moved their
+        // chip_stack_lock helpers into a private scoped-lock implementation.
+#if CHIP_STACK_LOCK_TRACKING_ENABLED
+        if (chip::DeviceLayer::PlatformMgr().IsChipStackLockedByCurrentThread()) {
+            status_ = lock::ALREADY_TAKEN;
+            return;
+        }
+#endif
+        chip::DeviceLayer::PlatformMgr().LockChipStack();
+        status_ = lock::SUCCESS;
+    }
 
     ~MatterStackLockGuard()
     {
         if (status_ == lock::SUCCESS) {
-            lock::chip_stack_unlock();
+            chip::DeviceLayer::PlatformMgr().UnlockChipStack();
         }
     }
 
@@ -80,6 +92,8 @@ public:
     }
 
 private:
+    MatterStackLockGuard(const MatterStackLockGuard &) = delete;
+    MatterStackLockGuard &operator=(const MatterStackLockGuard &) = delete;
     lock::status_t status_;
 };
 

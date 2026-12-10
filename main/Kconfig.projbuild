@@ -1,0 +1,14 @@
+menu "DDCMatter hardware"
+
+config DDCMATTER_HDMI_WAKE
+    bool "Enable the DDCMatter V1 HDMI reconnect circuit"
+    default n
+    depends on IDF_TARGET_ESP32
+    help
+        Enable only on the custom V1 PCB with TPD12S016:
+        GPIO26 controls HDMI +5 V, GPIO27 enables the DDC level shifters,
+        and GPIO34 reads the monitor's HPD output. Do not enable on an
+        arbitrary development board. Both outputs are open drain and
+        require the V1 board's external pull-ups. This does not enable OTA.
+
+endmenu

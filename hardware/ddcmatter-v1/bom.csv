@@ -1,0 +1,45 @@
+Reference,Value,Manufacturer,MPN,Footprint,DNP
+U1,ESP32-WROOM-32E-N16,Espressif,ESP32-WROOM-32E-N16,RF_Module:ESP32-WROOM-32E,False
+R1,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+C1,1uF 10V,Murata,GRM21BR71A105KA01L,Capacitor_SMD:C_0805_2012Metric,False
+R2,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+SW1,RESET,E-Switch,TL3342F160QG,Button_Switch_SMD:SW_SPST_TL3342,False
+SW2,BOOT,E-Switch,TL3342F160QG,Button_Switch_SMD:SW_SPST_TL3342,False
+C2,10uF 10V,Murata,GRM21BR61A106KE19L,Capacitor_SMD:C_0805_2012Metric,False
+C3,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+R3,2.2k,Yageo,RC0805FR-072K2L,Resistor_SMD:R_0805_2012Metric,False
+D1,GREEN,Lite-On,LTST-C170KGKT,LED_SMD:LED_0805_2012Metric,False
+J1,USB-C POWER / UART,GCT,USB4105-GF-A,Connector_USB:USB_C_Receptacle_GCT_USB4105-xx-A_16P_TopMnt_Horizontal,False
+R4,5.1k 1%,Yageo,RC0805FR-075K1L,Resistor_SMD:R_0805_2012Metric,False
+R5,5.1k 1%,Yageo,RC0805FR-075K1L,Resistor_SMD:R_0805_2012Metric,False
+F1,0.75A hold,Littelfuse,1206L075/6,Fuse:Fuse_1206_3216Metric,False
+D2,SMF5.0A,Littelfuse,SMF5.0A,Diode_SMD:D_SOD-123F,False
+U2,AP63203WU-7 / 3.3V,Diodes Incorporated,AP63203WU-7,Package_TO_SOT_SMD:TSOT-23-6,False
+C4,10uF 16V,Murata,GRM21BR61C106KE15L,Capacitor_SMD:C_0805_2012Metric,False
+C5,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+L1,4.7uH shielded,Bourns,SRP5030T-4R7M,Inductor_SMD:L_Bourns_SRP5030T,False
+C6,22uF 10V,Murata,GRM31CR61A226KE19L,Capacitor_SMD:C_1206_3216Metric,False
+C7,22uF 10V,Murata,GRM31CR61A226KE19L,Capacitor_SMD:C_1206_3216Metric,False
+U3,CH340C / 3.3V,WCH,CH340C,Package_SO:SOIC-16_3.9x9.9mm_P1.27mm,False
+U5,USBLC6-2SC6,STMicroelectronics,USBLC6-2SC6,Package_TO_SOT_SMD:SOT-23-6,False
+C8,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+C9,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+Q1,MMBT3904 / EN,onsemi,MMBT3904LT1G,Package_TO_SOT_SMD:SOT-23,False
+Q2,MMBT3904 / BOOT,onsemi,MMBT3904LT1G,Package_TO_SOT_SMD:SOT-23,False
+R6,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+R7,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+U4,TPD12S016PWR,Texas Instruments,TPD12S016PWR,Package_SO:TSSOP-24_4.4x7.8mm_P0.65mm,False
+J2,HDMI DDC ONLY,Amphenol,10029449-001RLF,Connector_Video:HDMI_A_Amphenol_10029449-x01xLF_Horizontal,False
+R8,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+R9,10k,Yageo,RC0805FR-0710KL,Resistor_SMD:R_0805_2012Metric,False
+R10,4.7k bleed,Yageo,RC0805FR-074K7L,Resistor_SMD:R_0805_2012Metric,False
+C10,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+C11,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+C12,100nF 25V,Murata,GRM21BR71E104KA01L,Capacitor_SMD:C_0805_2012Metric,False
+TP1,GND,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP2,+3V3,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP3,+5V,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP4,DDC_SCL,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP5,DDC_SDA,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP6,HDMI_HPD,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False
+TP7,HDMI_5V,PCB copper,,TestPoint:TestPoint_Pad_D1.5mm,False

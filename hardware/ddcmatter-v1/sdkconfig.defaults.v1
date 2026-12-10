@@ -1,0 +1,8 @@
+# Apply after the repository sdkconfig.defaults for the custom 16 MB V1 PCB.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="hardware/ddcmatter-v1/partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="hardware/ddcmatter-v1/partitions.csv"
+CONFIG_DDCMATTER_HDMI_WAKE=y
+# A/B slots are provisioned; an OTA transport and boot health/rollback integration
+# remain separate work. Do not claim working OTA just from this partition table.

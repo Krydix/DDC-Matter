@@ -2,9 +2,6 @@
 #include <atomic>
 #include <cstring>
 
-#include "lwip/inet.h"
-#include "lwip/sockets.h"
-
 #include "esp_check.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -23,6 +20,7 @@ extern "C" {
 #include "matter.h"
 #include "monitor_db.h"
 #include "webserver.h"
+#include "wol.h"
 }
 
 static const char *TAG = "app_main";
@@ -64,7 +62,7 @@ typedef struct {
     monitor_profile_t profile;
     matter_runtime_t matter;
     webserver_context_t web;
-    bool monitor_available;
+    std::atomic_bool monitor_available;
     std::atomic_bool post_commission_started;
     std::atomic_bool post_commission_finished;
     std::atomic_bool network_ready;
@@ -83,6 +81,7 @@ static void schedule_webserver_start(app_context_t *app);
 static void schedule_web_mdns_retry(app_context_t *app);
 static esp_err_t enqueue_monitor_write(app_context_t *app, monitor_write_kind_t kind, uint16_t endpoint_id, uint8_t value);
 static uint8_t matter_level_to_ddc_value(uint8_t matter_level);
+static bool try_find_mode_for_input(const display_config_t *config, uint16_t value, uint8_t *mode);
 static bool find_input_slot_for_endpoint(const matter_runtime_t *runtime, uint16_t endpoint_id, uint8_t *slot);
 static esp_err_t set_input_value(app_context_t *app, uint8_t input_value);
 static void wake_input_slot_if_configured(app_context_t *app, uint8_t slot);
@@ -99,6 +98,12 @@ static esp_err_t write_input_for_endpoint(app_context_t *app, uint16_t endpoint_
                         "input endpoint not found");
     ESP_RETURN_ON_FALSE(slot < INPUT_SLOT_COUNT && app->config.inputs[slot].enabled, ESP_ERR_INVALID_STATE, TAG,
                         "input slot unavailable");
+    // Selecting an input is also a request to see it: ask a standby display to
+    // power on first. Displays without VCP 0xD6 ignore this.
+    esp_err_t power_err = ddc_power_on(&app->ddc);
+    if (power_err != ESP_OK) {
+        ESP_LOGD(TAG, "DDC power-on before input switch failed: %s", esp_err_to_name(power_err));
+    }
     esp_err_t err = set_input_value(app, app->config.inputs[slot].value);
     if (err == ESP_OK) {
         wake_input_slot_if_configured(app, slot);
@@ -198,19 +203,6 @@ static esp_netif_t *get_primary_netif(void)
     return nullptr;
 }
 
-static esp_netif_t *get_ipv4_netif(void)
-{
-    const char *keys[] = {kWifiStaNetifKey, kEthNetifKey};
-    for (const char *key : keys) {
-        esp_netif_t *netif = esp_netif_get_handle_from_ifkey(key);
-        esp_netif_ip_info_t ip_info = {};
-        if (netif != nullptr && esp_netif_get_ip_info(netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0) {
-            return netif;
-        }
-    }
-    return nullptr;
-}
-
 static bool get_web_mdns_addresses(mdns_ip_addr_t addresses[2])
 {
     esp_netif_t *netif = get_primary_netif();
@@ -240,66 +232,13 @@ static bool get_web_mdns_addresses(mdns_ip_addr_t addresses[2])
     return count > 0;
 }
 
-static bool get_wol_broadcast_address(in_addr_t *address)
-{
-    esp_netif_t *netif = get_ipv4_netif();
-    if (netif == nullptr) {
-        return false;
-    }
-
-    esp_netif_ip_info_t ip_info = {};
-    if (esp_netif_get_ip_info(netif, &ip_info) != ESP_OK || ip_info.ip.addr == 0 || ip_info.netmask.addr == 0) {
-        return false;
-    }
-
-    *address = ip_info.ip.addr | ~ip_info.netmask.addr;
-    return true;
-}
-
-static esp_err_t send_wol_magic_packet(const char *mac)
-{
-    uint8_t mac_bytes[6] = {0};
-    uint8_t payload[6 + 16 * sizeof(mac_bytes)] = {0};
-    sockaddr_in destination = {};
-    in_addr_t broadcast_address = INADDR_BROADCAST;
-
-    ESP_RETURN_ON_FALSE(config_parse_wol_mac(mac, mac_bytes), ESP_ERR_INVALID_ARG, TAG, "invalid wol mac");
-
-    memset(payload, 0xFF, 6);
-    for (size_t repeat = 0; repeat < 16; ++repeat) {
-        memcpy(payload + 6 + repeat * sizeof(mac_bytes), mac_bytes, sizeof(mac_bytes));
-    }
-
-    if (get_wol_broadcast_address(&broadcast_address)) {
-        destination.sin_addr.s_addr = broadcast_address;
-    } else {
-        destination.sin_addr.s_addr = INADDR_BROADCAST;
-    }
-    destination.sin_family = AF_INET;
-    destination.sin_port = htons(9);
-
-    int socket_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
-    ESP_RETURN_ON_FALSE(socket_fd >= 0, ESP_FAIL, TAG, "wol socket create failed");
-
-    int broadcast_enabled = 1;
-    if (setsockopt(socket_fd, SOL_SOCKET, SO_BROADCAST, &broadcast_enabled, sizeof(broadcast_enabled)) != 0) {
-        close(socket_fd);
-        return ESP_FAIL;
-    }
-
-    ssize_t sent = sendto(socket_fd, payload, sizeof(payload), 0, reinterpret_cast<sockaddr *>(&destination),
-                          sizeof(destination));
-    close(socket_fd);
-    return sent == (ssize_t)sizeof(payload) ? ESP_OK : ESP_FAIL;
-}
-
 static void wake_input_slot_if_configured(app_context_t *app, uint8_t slot)
 {
     if (slot >= INPUT_SLOT_COUNT || app->config.inputs[slot].wol_mac[0] == '\0') {
         return;
     }
 
-    esp_err_t err = send_wol_magic_packet(app->config.inputs[slot].wol_mac);
+    esp_err_t err = wol_send_magic_packet(app->config.inputs[slot].wol_mac);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wake-on-lan failed for slot %u: %s", static_cast<unsigned int>(slot), esp_err_to_name(err));
         return;
@@ -454,6 +393,15 @@ static TickType_t input_probe_settle_delay(const app_context_t *app)
     return monitor_uses_lg_inputs(app) ? LG_INPUT_PROBE_SETTLE_DELAY : INPUT_PROBE_SETTLE_DELAY;
 }
 
+static ddc_vcp_value_t inferred_input_value(uint8_t input_value)
+{
+    ddc_vcp_value_t value = {};
+    value.present = true;
+    value.current_value = input_value;
+    value.maximum_value = 0xff;
+    return value;
+}
+
 static esp_err_t read_current_input_value(app_context_t *app, ddc_vcp_value_t *value)
 {
     esp_err_t err = ddc_get_input_source(&app->ddc, value);
@@ -491,10 +439,7 @@ static esp_err_t read_current_input_value(app_context_t *app, ddc_vcp_value_t *v
     }
 
     if (matched_count == 1) {
-        std::memset(value, 0, sizeof(*value));
-        value->present = true;
-        value->current_value = matched_value;
-        value->maximum_value = 0xff;
+        *value = inferred_input_value(matched_value);
         app->last_requested_input_valid = true;
         app->last_requested_input_value = matched_value;
         app->last_known_mode = matched_mode;
@@ -504,10 +449,7 @@ static esp_err_t read_current_input_value(app_context_t *app, ddc_vcp_value_t *v
 
     if (app->last_requested_input_valid &&
         mccs_input_matches_lg_fingerprint(app->last_requested_input_value, fingerprint_value)) {
-        std::memset(value, 0, sizeof(*value));
-        value->present = true;
-        value->current_value = app->last_requested_input_value;
-        value->maximum_value = 0xff;
+        *value = inferred_input_value(app->last_requested_input_value);
         ESP_LOGI(TAG, "LG input fingerprint 0x%02X fell back to last requested 0x%02X", fingerprint_value,
                  app->last_requested_input_value);
         return ESP_OK;
@@ -602,6 +544,17 @@ static void log_startup_i2c_probe(app_context_t *app)
              header_valid ? "valid" : "unexpected");
 }
 
+static void apply_edid_identity(display_config_t *config, const edid_info_t *info)
+{
+    std::strncpy(config->pnp_id, info->pnp_id, sizeof(config->pnp_id) - 1);
+    if (info->has_name) {
+        std::strncpy(config->monitor_name, info->monitor_name, sizeof(config->monitor_name) - 1);
+    }
+    // No remote profile source exists in this firmware; mappings are on-device.
+    config->profile_cached = false;
+    config->db_match = false;
+}
+
 static esp_err_t detect_monitor(app_context_t *app, bool force_remote_refresh)
 {
     uint8_t edid[128] = {0};
@@ -618,20 +571,12 @@ static esp_err_t detect_monitor(app_context_t *app, bool force_remote_refresh)
     app->monitor_available = true;
 
     apply_safe_defaults(&app->config);
-    std::strncpy(app->config.pnp_id, info.pnp_id, sizeof(app->config.pnp_id) - 1);
-    if (info.has_name) {
-        std::strncpy(app->config.monitor_name, info.monitor_name, sizeof(app->config.monitor_name) - 1);
-    }
+    apply_edid_identity(&app->config, &info);
 
     ESP_RETURN_ON_ERROR(config_load_user(&stored_user, &user_found), TAG, "load user config failed");
     if (user_found && stored_user.user_override && !force_remote_refresh) {
         app->config = stored_user;
-        std::strncpy(app->config.pnp_id, info.pnp_id, sizeof(app->config.pnp_id) - 1);
-        if (info.has_name) {
-            std::strncpy(app->config.monitor_name, info.monitor_name, sizeof(app->config.monitor_name) - 1);
-        }
-        app->config.profile_cached = false;
-        app->config.db_match = false;
+        apply_edid_identity(&app->config, &info);
         ESP_LOGI(TAG, "using user override config");
         return ESP_OK;
     }
@@ -655,8 +600,6 @@ static esp_err_t detect_monitor(app_context_t *app, bool force_remote_refresh)
                                                     app->config.pnp_id);
             }
             copy_inputs_from_slots(&app->config, slots);
-            app->config.db_match = false;
-            app->config.profile_cached = false;
             ESP_LOGI(TAG, "using direct DDC capabilities");
             return ESP_OK;
         }
@@ -666,8 +609,6 @@ static esp_err_t detect_monitor(app_context_t *app, bool force_remote_refresh)
 
     mccs_fill_default_inputs_for_display(app->config.inputs, INPUT_SLOT_COUNT, app->config.monitor_name,
                                          app->config.pnp_id);
-    app->config.db_match = false;
-    app->config.profile_cached = false;
     ESP_LOGI(TAG, "using MCCS defaults");
     return ESP_OK;
 }
@@ -685,14 +626,6 @@ static esp_err_t set_input_value(app_context_t *app, uint8_t input_value)
         }
     }
     return err;
-}
-
-static esp_err_t get_level_value(app_context_t *app, bool contrast, uint8_t vcp, ddc_vcp_value_t *value)
-{
-    if (!app->monitor_available) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return ddc_get_vcp(&app->ddc, vcp, value);
 }
 
 static esp_err_t get_input_source_state(app_context_t *app, web_input_source_state_t *state)
@@ -866,9 +799,7 @@ static esp_err_t probe_inputs_cb(void *ctx)
                 continue;
             }
 
-            resolved.present = true;
-            resolved.current_value = requested;
-            resolved.maximum_value = 0xff;
+            resolved = inferred_input_value(requested);
             ESP_LOGW(TAG, "LG input probe falling back to requested value 0x%02X after unreadable readback", requested);
         }
 
@@ -892,27 +823,32 @@ static esp_err_t probe_inputs_cb(void *ctx)
     return ESP_OK;
 }
 
-static esp_err_t detect_cb(void *ctx)
+static esp_err_t redetect_monitor(app_context_t *app, bool force_refresh)
 {
-    app_context_t *app = static_cast<app_context_t *>(ctx);
-    ESP_RETURN_ON_ERROR(detect_monitor(app, false), TAG, "detect failed");
+    ESP_RETURN_ON_ERROR(detect_monitor(app, force_refresh), TAG, "detect failed");
     ESP_RETURN_ON_ERROR(matter_sync_input_endpoints(&app->config), TAG, "input endpoint sync failed");
     sync_runtime_state(app);
     return ESP_OK;
+}
+
+static esp_err_t detect_cb(void *ctx)
+{
+    return redetect_monitor(static_cast<app_context_t *>(ctx), false);
 }
 
 static esp_err_t refresh_db_cb(void *ctx)
 {
-    app_context_t *app = static_cast<app_context_t *>(ctx);
-    ESP_RETURN_ON_ERROR(detect_monitor(app, true), TAG, "db refresh detect failed");
-    ESP_RETURN_ON_ERROR(matter_sync_input_endpoints(&app->config), TAG, "input endpoint sync failed");
-    sync_runtime_state(app);
-    return ESP_OK;
+    return redetect_monitor(static_cast<app_context_t *>(ctx), true);
 }
 
 static esp_err_t get_level_cb(bool contrast, uint8_t vcp, ddc_vcp_value_t *value, void *ctx)
 {
-    return get_level_value(static_cast<app_context_t *>(ctx), contrast, vcp, value);
+    (void)contrast;
+    app_context_t *app = static_cast<app_context_t *>(ctx);
+    if (!app->monitor_available) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return ddc_get_vcp(&app->ddc, vcp, value);
 }
 
 static esp_err_t set_level_cb(bool contrast, uint8_t vcp, uint8_t value, void *ctx)
@@ -935,15 +871,44 @@ static esp_err_t open_commissioning_window_cb(void *ctx)
     return matter_open_basic_commissioning_window();
 }
 
+static esp_err_t wake_display_cb(const ddc_wake_request_t *request, web_wake_result_t *result, void *ctx)
+{
+    app_context_t *app = static_cast<app_context_t *>(ctx);
+    *result = {};
+
+    // A display only stays awake while its selected source sends video, so
+    // wake that source's computer first; it needs the longest head start.
+    uint8_t slot = 0;
+    bool input_known = app->last_requested_input_valid &&
+                       try_find_mode_for_input(&app->config, app->last_requested_input_value, &slot);
+    if (input_known) {
+        wake_input_slot_if_configured(app, slot);
+    }
+
+    ddc_wake_request_t wake = *request;
+    wake.probe_vcp = app->config.brightness_vcp;
+    esp_err_t err = ddc_wake_display(&app->ddc, &wake, &result->ddc);
+    if (err != ESP_OK || !result->ddc.ddc_responding) {
+        return err;
+    }
+
+    // Allow a wake even when boot detection could not find the sleeping monitor.
+    app->monitor_available = true;
+    // A reconnect can make the display jump to the empty control input; put it
+    // back on the input that has a real source.
+    if (result->ddc.reconnected && input_known && set_input_value(app, app->last_requested_input_value) == ESP_OK) {
+        result->input_restored = true;
+    }
+    return ESP_OK;
+}
+
 static esp_err_t get_input_source_state_cb(web_input_source_state_t *state, void *ctx)
 {
     return get_input_source_state(static_cast<app_context_t *>(ctx), state);
 }
 
-/* Called once when the device first gets an IP address (post-commissioning).
- * If we previously fell through to DDC-caps or MCCS defaults, try the remote
- * ddccontrol-db fetch now that network is available.  Runs in a dedicated task
- * so I2C is not driven from the Matter event-loop task. */
+/* Pushes live brightness, contrast and input readbacks into Matter. Does I2C,
+ * so call it from an app task, never from the Matter event loop. */
 static void sync_runtime_state(app_context_t *app)
 {
     if (app->monitor_available) {
@@ -1112,6 +1077,7 @@ extern "C" void app_main(void)
     app.web.set_level = set_level_cb;
     app.web.open_commissioning_window = open_commissioning_window_cb;
     app.web.get_input_source_state = get_input_source_state_cb;
+    app.web.wake_display = wake_display_cb;
     app.web.ctx = &app;
 
     const esp_timer_create_args_t webserver_retry_timer_args = {

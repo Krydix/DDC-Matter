@@ -3,6 +3,8 @@ ROOT_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 -include $(ROOT_DIR)/.env.mk
 
 BUILD_DIR ?= $(ROOT_DIR)/build
+V1_BUILD_DIR ?= $(ROOT_DIR)/build/v1
+V1_BUILD_FLAGS = -D SDKCONFIG="$(V1_BUILD_DIR)/sdkconfig.board" -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;hardware/ddcmatter-v1/sdkconfig.defaults.v1"
 DEBUG_BUILD_DIR ?= $(ROOT_DIR)/build-debug
 DEPS_DIR ?= $(ROOT_DIR)/.deps
 DEFAULT_IDF_PATH := $(firstword $(wildcard $(ROOT_DIR)/.deps/esp-idf $(HOME)/esp/esp-idf))
@@ -194,7 +196,7 @@ define run_esptool_merge
 		echo "Wrote $(MERGED_BIN)"'
 endef
 
-.PHONY: help dev-init install-hooks build build-debug merged-bin reconfigure clean clean-debug fullclean fullclean-debug flash flash-safe flash-manual flash-manual-run flash-debug flash-safe-debug erase-flash erase-nvs fresh-flash probe probe-manual monitor monitor-idf flash-monitor flash-monitor-idf flash-monitor-debug size detect-port web-installer ci-pages
+.PHONY: build-v1 flash-v1 help dev-init install-hooks build build-debug merged-bin reconfigure clean clean-debug fullclean fullclean-debug flash flash-safe flash-manual flash-manual-run flash-debug flash-safe-debug erase-flash erase-nvs fresh-flash probe probe-manual monitor monitor-idf flash-monitor flash-monitor-idf flash-monitor-debug size detect-port web-installer ci-pages
 
 help:
 	@printf '%s\n' \
@@ -202,6 +204,8 @@ help:
 		'  make dev-init        Clone and bootstrap repo-local ESP-IDF and esp-matter dependencies' \
 		'  make install-hooks   Enable the version-controlled pre-push validation hook' \
 		'  make build           Build the firmware image' \
+		'  make build-v1        Build the 16 MB custom PCB firmware with HDMI wake' \
+		'  make flash-v1        Build and flash the custom PCB through USB-C' \
 		'  make build-debug     Build the standalone serial DDC debug image in build-debug/' \
 		'  make merged-bin      Create a single merged flash image for external tools' \
 		'  make reconfigure     Re-run CMake and sdkconfig generation' \
@@ -245,6 +249,12 @@ install-hooks:
 
 build:
 	$(call run_idf,build $(IDF_BUILD_ARGS))
+
+build-v1:
+	$(MAKE) build BUILD_DIR="$(V1_BUILD_DIR)" IDF_BUILD_ARGS='$(V1_BUILD_FLAGS)'
+
+flash-v1: build-v1
+	$(MAKE) flash BUILD_DIR="$(V1_BUILD_DIR)"
 
 build-debug:
 	$(MAKE) build BUILD_DIR=$(DEBUG_BUILD_DIR) IDF_BUILD_ARGS='$(strip $(IDF_BUILD_ARGS) $(DEBUG_BUILD_FLAG))'

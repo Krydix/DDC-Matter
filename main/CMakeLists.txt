@@ -1,5 +1,6 @@
 set(app_srcs
     "ddc.c"
+    "hdmi_wake.c"
     "edid.c"
     "mccs.c")
 
@@ -17,11 +18,13 @@ else()
         "config.c"
         "matter.cpp"
         "monitor_db.c"
-        "webserver.c")
+        "webserver.c"
+        "wol.c")
     list(APPEND app_requires
         esp_matter
         esp_event
         esp_netif
+        lwip
         esp_timer
         mdns
         nvs_flash

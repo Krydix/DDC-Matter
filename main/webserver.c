@@ -45,15 +45,22 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *me
     return httpd_resp_sendstr(req, message);
 }
 
-static esp_err_t send_json(httpd_req_t *req, cJSON *json)
+static esp_err_t send_json_text(httpd_req_t *req, const char *text)
 {
-    char *text = cJSON_PrintUnformatted(json);
-    if (text == NULL) {
-        return ESP_ERR_NO_MEM;
-    }
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    esp_err_t err = httpd_resp_sendstr(req, text);
+    return httpd_resp_sendstr(req, text);
+}
+
+/* Sends and frees a response document; NULL reports an allocation failure. */
+static esp_err_t send_json(httpd_req_t *req, cJSON *json)
+{
+    char *text = json != NULL ? cJSON_PrintUnformatted(json) : NULL;
+    cJSON_Delete(json);
+    if (text == NULL) {
+        return send_error(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+    esp_err_t err = send_json_text(req, text);
     free(text);
     return err;
 }
@@ -98,10 +105,38 @@ static esp_err_t send_body_read_error(httpd_req_t *req, body_read_result_t resul
     return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"incomplete body\"}");
 }
 
+/* Reads and parses a JSON object body. On failure the error response has
+ * already been sent and *json is NULL; the caller just returns the result. */
+static esp_err_t read_json_body(httpd_req_t *req, char *body, size_t body_size, cJSON **json)
+{
+    *json = NULL;
+    body_read_result_t body_result = receive_body(req, body, body_size);
+    if (body_result != BODY_READ_OK) {
+        return send_body_read_error(req, body_result);
+    }
+    cJSON *parsed = cJSON_Parse(body);
+    if (!cJSON_IsObject(parsed)) {
+        cJSON_Delete(parsed);
+        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid json\"}");
+    }
+    *json = parsed;
+    return ESP_OK;
+}
+
+static bool json_integer_in_range(const cJSON *item, int minimum, int maximum)
+{
+    return cJSON_IsNumber(item) && item->valuedouble >= minimum && item->valuedouble <= maximum &&
+           item->valuedouble == (double)item->valueint;
+}
+
 static bool json_number_is_u8(const cJSON *item)
 {
-    return cJSON_IsNumber(item) && item->valuedouble >= 0 && item->valuedouble <= UINT8_MAX &&
-           item->valuedouble == (double)item->valueint;
+    return json_integer_in_range(item, 0, UINT8_MAX);
+}
+
+static bool json_string_equals(const cJSON *item, const char *text)
+{
+    return cJSON_IsString(item) && item->valuestring != NULL && strcmp(item->valuestring, text) == 0;
 }
 
 static bool parse_u8_text(const char *text, uint8_t *value)
@@ -126,6 +161,7 @@ static cJSON *build_config_json(void)
     cJSON_AddNumberToObject(root, "brightnessVcp", s_ctx->config->brightness_vcp);
     cJSON_AddNumberToObject(root, "contrastVcp", s_ctx->config->contrast_vcp);
     cJSON_AddStringToObject(root, "profileUrl", s_ctx->profile->url);
+    cJSON_AddBoolToObject(root, "hdmiReconnectSupported", hdmi_wake_supported());
 
     cJSON *inputs = cJSON_AddArrayToObject(root, "inputs");
     for (size_t i = 0; i < INPUT_SLOT_COUNT; ++i) {
@@ -256,13 +292,7 @@ static esp_err_t index_handler(httpd_req_t *req)
 
 static esp_err_t get_config_handler(httpd_req_t *req)
 {
-    cJSON *json = build_config_json();
-    if (json == NULL) {
-        return send_error(req, "500 Internal Server Error", "{\"ok\":false}");
-    }
-    esp_err_t err = send_json(req, json);
-    cJSON_Delete(json);
-    return err;
+    return send_json(req, build_config_json());
 }
 
 static esp_err_t get_levels_handler(httpd_req_t *req)
@@ -270,25 +300,68 @@ static esp_err_t get_levels_handler(httpd_req_t *req)
     level_request_t request = {};
     init_level_request(&request);
     parse_level_query(req, &request);
-
-    cJSON *json = build_levels_json(&request);
-    if (json == NULL) {
-        return send_error(req, "500 Internal Server Error", "{\"ok\":false}");
-    }
-    esp_err_t err = send_json(req, json);
-    cJSON_Delete(json);
-    return err;
+    return send_json(req, build_levels_json(&request));
 }
 
 static esp_err_t get_input_source_handler(httpd_req_t *req)
 {
-    cJSON *json = build_input_source_json();
-    if (json == NULL) {
-        return send_error(req, "500 Internal Server Error", "{\"ok\":false}");
+    return send_json(req, build_input_source_json());
+}
+
+/* Applies a config document to *updated. Returns NULL on success, otherwise
+ * the JSON error body for a 400 response. */
+static const char *parse_config_json(const cJSON *json, display_config_t *updated)
+{
+    cJSON *brightness = cJSON_GetObjectItemCaseSensitive(json, "brightnessVcp");
+    cJSON *contrast = cJSON_GetObjectItemCaseSensitive(json, "contrastVcp");
+    cJSON *inputs = cJSON_GetObjectItemCaseSensitive(json, "inputs");
+    if (brightness != NULL && !json_number_is_u8(brightness)) {
+        return "{\"ok\":false,\"error\":\"invalid brightness VCP\"}";
     }
-    esp_err_t err = send_json(req, json);
-    cJSON_Delete(json);
-    return err;
+    if (contrast != NULL && !json_number_is_u8(contrast)) {
+        return "{\"ok\":false,\"error\":\"invalid contrast VCP\"}";
+    }
+    if (inputs != NULL && (!cJSON_IsArray(inputs) || cJSON_GetArraySize(inputs) > INPUT_SLOT_COUNT)) {
+        return "{\"ok\":false,\"error\":\"invalid inputs array\"}";
+    }
+    if (brightness != NULL) {
+        updated->brightness_vcp = (uint8_t)brightness->valueint;
+    }
+    if (contrast != NULL) {
+        updated->contrast_vcp = (uint8_t)contrast->valueint;
+    }
+
+    input_slot_t *slot = updated->inputs;
+    cJSON *input = NULL;
+    cJSON_ArrayForEach(input, inputs) {
+        cJSON *value = cJSON_GetObjectItemCaseSensitive(input, "value");
+        cJSON *enabled = cJSON_GetObjectItemCaseSensitive(input, "enabled");
+        cJSON *name = cJSON_GetObjectItemCaseSensitive(input, "name");
+        cJSON *wake_on_lan_mac = cJSON_GetObjectItemCaseSensitive(input, "wakeOnLanMac");
+        if (!cJSON_IsObject(input) || (value != NULL && !json_number_is_u8(value)) ||
+            (enabled != NULL && !cJSON_IsBool(enabled)) ||
+            (name != NULL && (!cJSON_IsString(name) || name->valuestring == NULL ||
+                              strlen(name->valuestring) >= sizeof(slot->name)))) {
+            return "{\"ok\":false,\"error\":\"invalid input mapping\"}";
+        }
+        if (value != NULL) {
+            slot->value = (uint8_t)value->valueint;
+        }
+        if (enabled != NULL) {
+            slot->enabled = cJSON_IsTrue(enabled);
+        }
+        if (name != NULL) {
+            strlcpy(slot->name, name->valuestring, sizeof(slot->name));
+        }
+        if (wake_on_lan_mac != NULL &&
+            (!cJSON_IsString(wake_on_lan_mac) || wake_on_lan_mac->valuestring == NULL ||
+             config_normalize_wol_mac(wake_on_lan_mac->valuestring, slot->wol_mac, sizeof(slot->wol_mac)) != ESP_OK)) {
+            return "{\"ok\":false,\"error\":\"invalid Wake-on-LAN MAC\"}";
+        }
+        ++slot;
+    }
+    updated->user_override = true;
+    return NULL;
 }
 
 static esp_err_t save_config_handler(httpd_req_t *req)
@@ -299,111 +372,41 @@ static esp_err_t save_config_handler(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"out of memory\"}");
     }
 
-    body_read_result_t body_result = receive_body(req, body, body_capacity);
-    if (body_result != BODY_READ_OK) {
-        free(body);
-        return send_body_read_error(req, body_result);
-    }
-
-    cJSON *json = cJSON_Parse(body);
+    cJSON *json = NULL;
+    esp_err_t err = read_json_body(req, body, body_capacity, &json);
     free(body);
-    if (!cJSON_IsObject(json)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid json\"}");
+    if (json == NULL) {
+        return err;
     }
 
     display_config_t updated = *s_ctx->config;
-    cJSON *brightness = cJSON_GetObjectItemCaseSensitive(json, "brightnessVcp");
-    cJSON *contrast = cJSON_GetObjectItemCaseSensitive(json, "contrastVcp");
-    cJSON *inputs = cJSON_GetObjectItemCaseSensitive(json, "inputs");
-    if (brightness != NULL && !json_number_is_u8(brightness)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid brightness VCP\"}");
-    }
-    if (contrast != NULL && !json_number_is_u8(contrast)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid contrast VCP\"}");
-    }
-    if (inputs != NULL && (!cJSON_IsArray(inputs) || cJSON_GetArraySize(inputs) > INPUT_SLOT_COUNT)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid inputs array\"}");
-    }
-    if (json_number_is_u8(brightness)) {
-        updated.brightness_vcp = (uint8_t)brightness->valueint;
-    }
-    if (json_number_is_u8(contrast)) {
-        updated.contrast_vcp = (uint8_t)contrast->valueint;
-    }
-    if (cJSON_IsArray(inputs)) {
-        size_t i = 0;
-        cJSON *input = NULL;
-        cJSON_ArrayForEach(input, inputs) {
-            if (i >= INPUT_SLOT_COUNT) {
-                break;
-            }
-            cJSON *value = cJSON_GetObjectItemCaseSensitive(input, "value");
-            cJSON *enabled = cJSON_GetObjectItemCaseSensitive(input, "enabled");
-            cJSON *name = cJSON_GetObjectItemCaseSensitive(input, "name");
-            cJSON *wake_on_lan_mac = cJSON_GetObjectItemCaseSensitive(input, "wakeOnLanMac");
-            if (!cJSON_IsObject(input) || (value != NULL && !json_number_is_u8(value)) ||
-                (enabled != NULL && !cJSON_IsBool(enabled)) ||
-                (name != NULL && (!cJSON_IsString(name) || name->valuestring == NULL ||
-                                  strlen(name->valuestring) >= sizeof(updated.inputs[i].name)))) {
-                cJSON_Delete(json);
-                return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid input mapping\"}");
-            }
-            if (json_number_is_u8(value)) {
-                updated.inputs[i].value = (uint8_t)value->valueint;
-            }
-            if (cJSON_IsBool(enabled)) {
-                updated.inputs[i].enabled = cJSON_IsTrue(enabled);
-            }
-            if (cJSON_IsString(name) && name->valuestring != NULL) {
-                strncpy(updated.inputs[i].name, name->valuestring, sizeof(updated.inputs[i].name) - 1);
-                updated.inputs[i].name[sizeof(updated.inputs[i].name) - 1] = '\0';
-            }
-            if (wake_on_lan_mac != NULL) {
-                if (!cJSON_IsString(wake_on_lan_mac) || wake_on_lan_mac->valuestring == NULL ||
-                    config_normalize_wol_mac(wake_on_lan_mac->valuestring, updated.inputs[i].wol_mac,
-                                             sizeof(updated.inputs[i].wol_mac)) != ESP_OK) {
-                    cJSON_Delete(json);
-                    return send_error(req, "400 Bad Request",
-                                      "{\"ok\":false,\"error\":\"invalid Wake-on-LAN MAC\"}");
-                }
-            }
-            ++i;
-        }
-    }
-    updated.user_override = true;
-
+    const char *parse_error = parse_config_json(json, &updated);
     cJSON_Delete(json);
+    if (parse_error != NULL) {
+        return send_error(req, "400 Bad Request", parse_error);
+    }
     if (s_ctx->apply_config(&updated, s_ctx->ctx) != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"save failed\"}");
     }
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return send_json_text(req, "{\"ok\":true}");
 }
 
 static esp_err_t test_input_handler(httpd_req_t *req)
 {
     char body[128] = {0};
-    body_read_result_t body_result = receive_body(req, body, sizeof(body));
-    if (body_result != BODY_READ_OK) {
-        return send_body_read_error(req, body_result);
-    }
-    cJSON *json = cJSON_Parse(body);
-    if (!cJSON_IsObject(json)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid json\"}");
+    cJSON *json = NULL;
+    esp_err_t err = read_json_body(req, body, sizeof(body), &json);
+    if (json == NULL) {
+        return err;
     }
     cJSON *value = cJSON_GetObjectItemCaseSensitive(json, "value");
-    esp_err_t err = json_number_is_u8(value) && s_ctx->test_input ?
+    err = json_number_is_u8(value) && s_ctx->test_input ?
         s_ctx->test_input((uint8_t)value->valueint, s_ctx->ctx) : ESP_ERR_INVALID_ARG;
     cJSON_Delete(json);
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"test failed\"}");
     }
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    return send_json_text(req, "{\"ok\":true}");
 }
 
 static esp_err_t probe_inputs_handler(httpd_req_t *req)
@@ -418,15 +421,10 @@ static esp_err_t probe_inputs_handler(httpd_req_t *req)
 static esp_err_t set_level_handler(httpd_req_t *req)
 {
     char body[160] = {0};
-    body_read_result_t body_result = receive_body(req, body, sizeof(body));
-    if (body_result != BODY_READ_OK) {
-        return send_body_read_error(req, body_result);
-    }
-
-    cJSON *json = cJSON_Parse(body);
-    if (!cJSON_IsObject(json)) {
-        cJSON_Delete(json);
-        return send_error(req, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid json\"}");
+    cJSON *json = NULL;
+    esp_err_t err = read_json_body(req, body, sizeof(body), &json);
+    if (json == NULL) {
+        return err;
     }
 
     cJSON *kind = cJSON_GetObjectItemCaseSensitive(json, "kind");
@@ -434,11 +432,11 @@ static esp_err_t set_level_handler(httpd_req_t *req)
     level_request_t request = {};
     init_level_request(&request);
     parse_level_json(json, &request);
-    bool contrast = cJSON_IsString(kind) && kind->valuestring != NULL && strcmp(kind->valuestring, "contrast") == 0;
-    bool brightness = cJSON_IsString(kind) && kind->valuestring != NULL && strcmp(kind->valuestring, "brightness") == 0;
+    bool contrast = json_string_equals(kind, "contrast");
+    bool brightness = json_string_equals(kind, "brightness");
     uint8_t requested_value = json_number_is_u8(value) ? (uint8_t)value->valueint : 0;
     uint8_t vcp = contrast ? request.contrast_vcp : request.brightness_vcp;
-    esp_err_t err = (brightness || contrast) && json_number_is_u8(value) && s_ctx->set_level ?
+    err = (brightness || contrast) && json_number_is_u8(value) && s_ctx->set_level ?
         s_ctx->set_level(contrast, vcp, requested_value, s_ctx->ctx) :
         ESP_ERR_INVALID_ARG;
     cJSON_Delete(json);
@@ -448,17 +446,11 @@ static esp_err_t set_level_handler(httpd_req_t *req)
     }
 
     cJSON *response = cJSON_CreateObject();
-    if (response == NULL) {
-        return send_error(req, "500 Internal Server Error", "{\"ok\":false}");
-    }
-
     cJSON_AddBoolToObject(response, "ok", true);
     cJSON_AddStringToObject(response, "kind", contrast ? "contrast" : "brightness");
     cJSON_AddNumberToObject(response, "value", requested_value);
     cJSON_AddNumberToObject(response, "vcp", vcp);
-    err = send_json(req, response);
-    cJSON_Delete(response);
-    return err;
+    return send_json(req, response);
 }
 
 static esp_err_t detect_handler(httpd_req_t *req)
@@ -491,9 +483,103 @@ static esp_err_t open_commissioning_window_handler(httpd_req_t *req)
                           "{\"ok\":false,\"error\":\"commissioning window failed\"}");
     }
 
-    httpd_resp_set_type(req, "application/json");
-    return httpd_resp_sendstr(req, "{\"ok\":true,\"timeoutSeconds\":900}");
+    return send_json_text(req, "{\"ok\":true,\"timeoutSeconds\":900}");
 }
+
+static bool parse_wake_reconnect(const cJSON *item, ddc_wake_reconnect_t *reconnect)
+{
+    static const struct {
+        const char *name;
+        ddc_wake_reconnect_t mode;
+    } modes[] = {
+        {"auto", DDC_WAKE_RECONNECT_AUTO},
+        {"always", DDC_WAKE_RECONNECT_ALWAYS},
+        {"never", DDC_WAKE_RECONNECT_NEVER},
+    };
+    for (size_t index = 0; index < sizeof(modes) / sizeof(modes[0]); ++index) {
+        if (json_string_equals(item, modes[index].name)) {
+            *reconnect = modes[index].mode;
+            return true;
+        }
+    }
+    return false;
+}
+
+static esp_err_t wake_display_handler(httpd_req_t *req)
+{
+    if (s_ctx->wake_display == NULL) {
+        return send_error(req, "501 Not Implemented", "{\"ok\":false,\"error\":\"wake is not available\"}");
+    }
+
+    ddc_wake_request_t request = {
+        .reconnect = DDC_WAKE_RECONNECT_AUTO,
+        .off_ms = HDMI_WAKE_DEFAULT_OFF_MS,
+    };
+    if (req->content_len > 0) {
+        char body[96] = {0};
+        cJSON *json = NULL;
+        esp_err_t err = read_json_body(req, body, sizeof(body), &json);
+        if (json == NULL) {
+            return err;
+        }
+        cJSON *duration = cJSON_GetObjectItemCaseSensitive(json, "offMs");
+        cJSON *reconnect = cJSON_GetObjectItemCaseSensitive(json, "reconnect");
+        const char *parse_error = NULL;
+        if (duration != NULL && !json_integer_in_range(duration, HDMI_WAKE_MIN_OFF_MS, HDMI_WAKE_MAX_OFF_MS)) {
+            parse_error = "{\"ok\":false,\"error\":\"offMs must be an integer from 100 to 5000\"}";
+        } else if (reconnect != NULL && !parse_wake_reconnect(reconnect, &request.reconnect)) {
+            parse_error = "{\"ok\":false,\"error\":\"reconnect must be auto, always or never\"}";
+        } else if (duration != NULL) {
+            request.off_ms = (uint32_t)duration->valueint;
+        }
+        cJSON_Delete(json);
+        if (parse_error != NULL) {
+            return send_error(req, "400 Bad Request", parse_error);
+        }
+    }
+
+    web_wake_result_t result = {0};
+    esp_err_t err = s_ctx->wake_display(&request, &result, s_ctx->ctx);
+    if (err == ESP_ERR_NOT_SUPPORTED) {
+        return send_error(req, "501 Not Implemented",
+                          "{\"ok\":false,\"error\":\"HDMI reconnect hardware is not enabled in this firmware\"}");
+    }
+    if (err == ESP_ERR_TIMEOUT) {
+        return send_error(req, "409 Conflict", "{\"ok\":false,\"error\":\"Monitor bus is busy; try again shortly\"}");
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "{\"ok\":false,\"error\":\"wake sequence failed\"}");
+    }
+
+    cJSON *response = cJSON_CreateObject();
+    cJSON_AddBoolToObject(response, "ok", true);
+    cJSON_AddBoolToObject(response, "powerOnSent", result.ddc.power_on_sent);
+    cJSON_AddBoolToObject(response, "reconnected", result.ddc.reconnected);
+    if (result.ddc.reconnected) {
+        cJSON_AddNumberToObject(response, "offMs", request.off_ms);
+        cJSON_AddBoolToObject(response, "hpd", result.ddc.hpd);
+    }
+    cJSON_AddBoolToObject(response, "ddcResponding", result.ddc.ddc_responding);
+    cJSON_AddNumberToObject(response, "powerMode", result.ddc.power_mode);
+    cJSON_AddBoolToObject(response, "inputRestored", result.input_restored);
+    return send_json(req, response);
+}
+
+/* One row per route; max_uri_handlers is sized from this table. */
+static const httpd_uri_t kRoutes[] = {
+    {.uri = "/", .method = HTTP_GET, .handler = index_handler},
+    {.uri = "/api/config", .method = HTTP_GET, .handler = get_config_handler},
+    {.uri = "/api/config", .method = HTTP_POST, .handler = save_config_handler},
+    {.uri = "/api/levels", .method = HTTP_GET, .handler = get_levels_handler},
+    {.uri = "/api/levels", .method = HTTP_POST, .handler = set_level_handler},
+    {.uri = "/api/input-source", .method = HTTP_GET, .handler = get_input_source_handler},
+    {.uri = "/api/test", .method = HTTP_POST, .handler = test_input_handler},
+    {.uri = "/api/probe-inputs", .method = HTTP_POST, .handler = probe_inputs_handler},
+    {.uri = "/api/detect", .method = HTTP_GET, .handler = detect_handler},
+    {.uri = "/api/wake", .method = HTTP_POST, .handler = wake_display_handler},
+    {.uri = "/api/matter/open-commissioning-window", .method = HTTP_POST, .handler = open_commissioning_window_handler},
+};
+static const size_t kRouteCount = sizeof(kRoutes) / sizeof(kRoutes[0]);
 
 esp_err_t webserver_start(webserver_context_t *ctx)
 {
@@ -503,7 +589,7 @@ esp_err_t webserver_start(webserver_context_t *ctx)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = HTTPD_STACK_SIZE;
     config.max_open_sockets = HTTPD_MAX_OPEN_SOCKETS;
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = kRouteCount;
     config.max_resp_headers = HTTPD_MAX_RESP_HEADERS;
     config.backlog_conn = HTTPD_BACKLOG_CONN;
     ESP_LOGI(TAG, "starting httpd free_heap=%u internal_heap=%u", (unsigned int)esp_get_free_heap_size(),
@@ -514,49 +600,11 @@ esp_err_t webserver_start(webserver_context_t *ctx)
         return err;
     }
 
-    httpd_uri_t index = {.uri = "/", .method = HTTP_GET, .handler = index_handler};
-    httpd_uri_t get_config = {.uri = "/api/config", .method = HTTP_GET, .handler = get_config_handler};
-    httpd_uri_t get_levels = {.uri = "/api/levels", .method = HTTP_GET, .handler = get_levels_handler};
-    httpd_uri_t get_input_source = {.uri = "/api/input-source", .method = HTTP_GET, .handler = get_input_source_handler};
-    httpd_uri_t save_config = {.uri = "/api/config", .method = HTTP_POST, .handler = save_config_handler};
-    httpd_uri_t test_input = {.uri = "/api/test", .method = HTTP_POST, .handler = test_input_handler};
-    httpd_uri_t probe_inputs = {.uri = "/api/probe-inputs", .method = HTTP_POST, .handler = probe_inputs_handler};
-    httpd_uri_t set_level = {.uri = "/api/levels", .method = HTTP_POST, .handler = set_level_handler};
-    httpd_uri_t detect = {.uri = "/api/detect", .method = HTTP_GET, .handler = detect_handler};
-    httpd_uri_t open_commissioning_window = {
-        .uri = "/api/matter/open-commissioning-window",
-        .method = HTTP_POST,
-        .handler = open_commissioning_window_handler,
-    };
-
-    httpd_uri_t *handlers[] = {
-        &index,
-        &get_config,
-        &get_levels,
-        &get_input_source,
-        &save_config,
-        &test_input,
-        &probe_inputs,
-        &set_level,
-        &detect,
-        &open_commissioning_window,
-    };
-    const char *handler_names[] = {
-        "index",
-        "config get",
-        "levels get",
-        "input source get",
-        "config post",
-        "test",
-        "probe",
-        "levels post",
-        "detect",
-        "commissioning window",
-    };
-    for (size_t handler_index = 0; handler_index < sizeof(handlers) / sizeof(handlers[0]); ++handler_index) {
-        err = httpd_register_uri_handler(server, handlers[handler_index]);
+    for (size_t index = 0; index < kRouteCount; ++index) {
+        err = httpd_register_uri_handler(server, &kRoutes[index]);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "%s register failed: %s", handler_names[handler_index], esp_err_to_name(err));
+            ESP_LOGE(TAG, "%s %s register failed: %s", kRoutes[index].method == HTTP_GET ? "GET" : "POST",
+                     kRoutes[index].uri, esp_err_to_name(err));
             httpd_stop(server);
             s_ctx = NULL;
             return err;

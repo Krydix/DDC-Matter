@@ -1,0 +1,23 @@
+DDCMatter V1.0 validation — 2026-09-05
+KiCad CLI 10.0.6: schematic ERC and PCB DRC with schematic parity pass.
+Zero ERC messages, zero DRC violations, zero unconnected pads.
+See detailed reports for the standard inactive checks; no violation exclusions.
+
+make build: PASS (ordinary 4 MB configuration, wake disabled).
+make build-v1: PASS (16 MB, wake enabled, final hardware/ddcmatter-v1/partitions.csv).
+V1 application: 2200528 bytes (0x2193d0) in each 0x600000-byte slot.
+python3 scripts/test_hdmi_wake.py: PASS.
+Host tests cover disabled-board no-op behavior, input limits, GPIO ordering,
+discharge and settle timing, read-only HPD, repeat operation, and error cleanup.
+Frontend embedded script: node --check PASS.
+git diff --check: PASS.
+Assembly BOM and placement references: exact match, 37 fitted components.
+Schematic PDF and board 3D render visually reviewed.
+
+Building against the installed esp-matter required replacing removed private
+lock helper calls with CHIP's public PlatformMgr lock/unlock API in matter.cpp.
+Boot/service commissioning order and Matter endpoints were preserved.
+
+NOT TESTED: physical PCB assembly, power/USB/RF/ESD, monitor wake compatibility,
+actual GPIO voltages/timing, USB flashing, or OTA delivery/rollback.
+No hardware was flashed and no PCB order was placed.
