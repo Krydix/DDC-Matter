@@ -17,7 +17,9 @@ concurrency:
 
 jobs:
   build-pages:
-    runs-on: ubuntu-latest
+    # Pinned: esp-matter's Python requirements (pgi) load libgirepository-1.0,
+    # which the ubuntu-26.04 image behind ubuntu-latest no longer ships.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
